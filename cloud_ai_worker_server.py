@@ -17,16 +17,18 @@ Runs on Google Cloud (Cloud Run / Compute Engine VM) or Local Machine:
 import base64
 import datetime
 import hashlib
+import hmac
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
 import time
 import urllib.request
 import zipfile
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import cv2
@@ -428,10 +430,28 @@ class GoogleCloudAIHandler(BaseHTTPRequestHandler):
     def _set_cors(self, status=200):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if origin and (
+            origin == RENDER_SERVER_URL.rstrip("/")
+            or re.fullmatch(r"http://(localhost|127\.0\.0\.1)(:\d+)?", origin)
+        ):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Edge-Token")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
         self.end_headers()
+
+    def _require_edge_token(self) -> bool:
+        edge_tok = (self.headers.get("X-Edge-Token") or "").strip()
+        if not edge_tok or not hmac.compare_digest(edge_tok, EDGE_BRIDGE_TOKEN):
+            self._set_cors(401)
+            self.wfile.write(json.dumps({"ok": False, "success": False, "error": "Unauthorized: valid X-Edge-Token required."}).encode("utf-8"))
+            return False
+        return True
 
     def do_OPTIONS(self):
         self._set_cors(200)
@@ -463,17 +483,19 @@ class GoogleCloudAIHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps({"error": "Endpoint not found"}).encode("utf-8"))
 
     def do_POST(self):
+        if not self._require_edge_token():
+            return
+        max_upload_bytes = 150 * 1024 * 1024  # 150 MB safety cap
         content_len = int(self.headers.get("Content-Length", 0))
+        if content_len > max_upload_bytes:
+            self._set_cors(413)
+            self.wfile.write(json.dumps({"ok": False, "success": False, "error": "Payload exceeds 150 MB limit."}).encode("utf-8"))
+            return
         raw_bytes = self.rfile.read(content_len) if content_len > 0 else b""
         content_type = str(self.headers.get("Content-Type") or "")
 
         # 0. Extract multi-format ZIP enrollment bundle -> JPGs -> 512-d Centroid + FSE1 Frontal Portrait
         if self.path.split("?")[0] == "/api/enroll-zip-extract":
-            edge_tok = self.headers.get("X-Edge-Token", "")
-            if edge_tok and edge_tok != EDGE_BRIDGE_TOKEN:
-                self._set_cors(401)
-                self.wfile.write(json.dumps({"ok": False, "success": False, "error": "Invalid X-Edge-Token"}).encode("utf-8"))
-                return
             try:
                 zip_bytes = None
                 roll_no = ""
@@ -562,21 +584,23 @@ class GoogleCloudAIHandler(BaseHTTPRequestHandler):
 
         # 2. Full End-of-Trip Driver & Road Video Analysis
         if self.path == "/api/analyze-trip":
-            bus_id = str(body.get("busId") or "FDZ-4589")
-            trip_id = str(body.get("tripId") or f"TRIP-{int(time.time())}")
+            bus_id = re.sub(r"[^A-Za-z0-9_-]", "", str(body.get("busId") or "FDZ-4589"))[:32] or "FDZ-4589"
+            raw_trip_id = str(body.get("tripId") or f"TRIP-{int(time.time())}")
+            trip_id = re.sub(r"[^A-Za-z0-9_-]", "", raw_trip_id)[:64] or f"TRIP-{int(time.time())}"
             trip_start_str = body.get("tripStartTime") or datetime.datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")
-            render_url = body.get("renderServerUrl") or RENDER_SERVER_URL
+            # Always use server-configured RENDER_SERVER_URL to prevent SSRF / token exfiltration
+            render_url = RENDER_SERVER_URL
             telemetry_deductions = float(body.get("telemetryScoreDeductions", 0.0))
 
             temp_files = []
-            driver_video_path = body.get("driverVideoPath")
+            driver_video_path = None
             enc_drv_b64 = body.get("driverVideoEncryptedBase64") or body.get("driverVideoBase64")
             if enc_drv_b64:
                 saved_drv = VIDEOS_DIR / f"driver_{trip_id}.mp4"
                 driver_video_path = _decode_uploaded_video(enc_drv_b64, saved_drv)
                 temp_files.append(saved_drv)
 
-            road_video_path = body.get("roadVideoPath")
+            road_video_path = None
             enc_road_b64 = body.get("roadVideoEncryptedBase64") or body.get("roadVideoBase64")
             if enc_road_b64:
                 saved_road = VIDEOS_DIR / f"road_{trip_id}.mp4"
@@ -735,7 +759,7 @@ if __name__ == "__main__":
     print(f"  Supabase Database : {SUPABASE_URL}")
     print(f"  Media Security    : FSE1 Authenticated Encryption Enabled")
     print("=" * 72)
-    server = HTTPServer(("0.0.0.0", PORT), GoogleCloudAIHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), GoogleCloudAIHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
